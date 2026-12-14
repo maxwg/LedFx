@@ -222,19 +222,25 @@ class ConfigEndpoint(RestEndpoint):
         Returns:
             None
         """
-        audio_config = config.pop("audio", {})
-
-        audio_config = validate_and_trim_config(
-            audio_config,
-            AudioInputSource.AUDIO_CONFIG_SCHEMA.fget(),
-            "audio",
-        )
-
-        audio_config = validate_and_trim_config(
-            audio_config,
-            AudioAnalysisSource.CONFIG_SCHEMA,
-            "audio",
-        )
+        raw_audio = config.pop("audio", None)
+        if raw_audio is not None:
+            existing_audio = dict(self._ledfx.config.get("audio", {}))
+            audio_update = {**existing_audio, **raw_audio}
+            if "audio_device" in raw_audio and "audio_device_name" not in raw_audio:
+                devices = AudioInputSource.input_devices()
+                audio_update["audio_device_name"] = devices.get(audio_update["audio_device"], "")
+            audio_config = validate_and_trim_config(
+                audio_update,
+                AudioInputSource.AUDIO_CONFIG_SCHEMA.fget(),
+                "audio",
+            )
+            audio_config = validate_and_trim_config(
+                audio_config,
+                AudioAnalysisSource.CONFIG_SCHEMA,
+                "audio",
+            )
+        else:
+            audio_config = {}
         wled_config = validate_and_trim_config(
             config.pop("wled_preferences", {}),
             WLED_CONFIG_SCHEMA,

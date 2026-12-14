@@ -4,6 +4,7 @@ from json import JSONDecodeError
 from aiohttp import web
 
 from ledfx.api import RestEndpoint
+from ledfx.controller_health import controller_health
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,11 +23,13 @@ class DevicesEndpoint(RestEndpoint):
         """
         response = {"status": "success", "devices": {}}
         for device in self._ledfx.devices.values():
+            health = controller_health(getattr(self._ledfx,"config_dir",None),device.id) if device.type == "wled" else None
             response["devices"][device.id] = {
                 "config": device.config,
                 "id": device.id,
                 "type": device.type,
-                "online": device.online,
+                "online": health["reachable"] if health is not None else device.online,
+                "controller_health": health,
                 "virtuals": device.virtuals,
                 "active_virtuals": device.active_virtuals,
             }

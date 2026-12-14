@@ -26,6 +26,8 @@ class Event:
     GLOBAL_PAUSE = "global_pause"
     VIRTUAL_PAUSE = "virtual_pause"
     AUDIO_INPUT_DEVICE_CHANGED = "audio_input_device_changed"
+    AUDIO_DEVICE_LIST_CHANGED = "audio_device_list_changed"
+    AUDIO_SOURCE_ERROR = "audio_source_error"
 
     def __init__(self, type: str):
         self.event_type = type
@@ -185,10 +187,28 @@ class LedFxShutdownEvent(Event):
         super().__init__(Event.LEDFX_SHUTDOWN)
 
 
+class AudioDeviceListChangedEvent(Event):
+    """Event emitted when the system audio device list changes (devices added/removed)"""
+
+    def __init__(self):
+        super().__init__(Event.AUDIO_DEVICE_LIST_CHANGED)
+
+
+class AudioSourceErrorEvent(Event):
+    """Event emitted when the configured audio source cannot be opened."""
+
+    def __init__(self, error_type: str, message: str, device_name: str = ""):
+        super().__init__(Event.AUDIO_SOURCE_ERROR)
+        self.error_type = error_type
+        self.message = message
+        self.device_name = device_name
+
+
 class EventListener:
     def __init__(self, callback: Callable, event_filter: dict = {}):
         self.callback = callback
-        self.filter = event_filter
+        self.filter = event_filter if event_filter is not None else {}
+        self.active = True
 
     def filter_event(self, event):
         event_dict = event.to_dict()
@@ -198,45 +218,87 @@ class EventListener:
 
         return False
 
+    def revoke(self) -> None:
+        self.active = False
+
 
 class Events:
     def __init__(self, ledfx):
         self._ledfx = ledfx
-        self._listeners = {}
+        import threading
+        self._lock = threading.Lock()
+        self._listeners: dict[str, tuple[EventListener, ...]] = {}
+        self._listener_errors: dict[tuple[str, str], tuple[float, int]] = {}
+
+    def has_listeners(self, event_type: str) -> bool:
+        with self._lock:
+            return bool(self._listeners.get(event_type))
 
     def fire_event(self, event: Event) -> None:
-        listeners = self._listeners.get(event.event_type, [])
-        if not listeners:
-            return
+        with self._lock:
+            listeners = self._listeners.get(event.event_type, ())
 
         for listener in listeners:
-            if not listener.filter_event(event):
-                self._ledfx.loop.call_soon_threadsafe(listener.callback, event)
+            try:
+                filtered = listener.filter_event(event)
+            except Exception as error:
+                self._report_error(event.event_type, listener, error)
+                continue
+            if not filtered:
+                self._ledfx.loop.call_soon_threadsafe(self._invoke, listener, event)
+
+    def _invoke(self, listener: EventListener, event: Event) -> None:
+        if not listener.active:
+            return
+        try:
+            listener.callback(event)
+        except Exception as error:
+            self._report_error(event.event_type, listener, error)
+
+    def _report_error(self, event_type: str, listener: EventListener, exc: Exception) -> None:
+        import time
+        name = getattr(listener.callback, "__qualname__", repr(listener.callback))
+        category = (name, type(exc).__name__)
+        now = time.monotonic()
+        with self._lock:
+            last_report, count = self._listener_errors.get(category, (None, 0))
+            count += 1
+            if last_report is not None and now - last_report < 1.0:
+                self._listener_errors[category] = (last_report, count)
+                return
+            self._listener_errors[category] = (now, 0)
+        _LOGGER.error(
+            "Event listener %s failed on %s (%d errors since last report)",
+            name,
+            event_type,
+            count,
+            exc_info=exc,
+        )
 
     def add_listener(
         self,
         callback: Callable,
         event_type: str,
         event_filter: dict = {},
-    ) -> None:
+    ) -> Callable[[], None]:
         listener = EventListener(callback, event_filter)
-        if event_type in self._listeners:
-            self._listeners[event_type].append(listener)
-        else:
-            self._listeners[event_type] = [listener]
+        with self._lock:
+            self._listeners[event_type] = self._listeners.get(event_type, ()) + (listener,)
 
         def remove_listener() -> None:
+            listener.revoke()
             self._remove_listener(event_type, listener)
 
         return remove_listener
 
-    def _remove_listener(self, event_type: str, listener: Callable) -> None:
-        try:
-            self._listeners[event_type].remove(listener)
-            if not self._listeners[event_type]:
-                self._listeners.pop(event_type)
-        except (KeyError, ValueError):
-            _LOGGER.warning("Failed to remove event listener %s", listener)
+    def _remove_listener(self, event_type: str, listener: EventListener) -> None:
+        with self._lock:
+            current = self._listeners.get(event_type, ())
+            new_listeners = tuple(l for l in current if l is not listener)
+            if new_listeners:
+                self._listeners[event_type] = new_listeners
+            else:
+                self._listeners.pop(event_type, None)
 
 
 # def get_event_types():

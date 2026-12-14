@@ -5,6 +5,8 @@ import os
 import shutil
 import sys
 
+_LOGGER = logging.getLogger(__name__)
+
 import voluptuous as vol
 from pkg_resources import parse_version
 

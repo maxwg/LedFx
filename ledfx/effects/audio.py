@@ -1,4 +1,5 @@
 import logging
+import os
 import queue
 import threading
 import time
@@ -13,19 +14,27 @@ import voluptuous as vol
 
 import ledfx.api.websocket
 from ledfx.api.websocket import WEB_AUDIO_CLIENTS, WebAudioStream
+from ledfx.config import save_config
 from ledfx.effects import Effect
 from ledfx.effects.math import ExpFilter
 from ledfx.effects.melbank import FFT_SIZE, MIC_RATE, Melbanks
-from ledfx.events import AudioDeviceChangeEvent, Event
+from ledfx.events import (
+    AudioDeviceChangeEvent,
+    AudioDeviceListChangedEvent,
+    AudioSourceErrorEvent,
+    Event,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 MIN_MIDI = 21
 MAX_MIDI = 108
+AUDIO_STALL_SECONDS = 3.5
+AUDIO_STALL_RETRY_SECONDS = 30.0
 
 
 class AudioInputSource:
-    _is_activated = False
+    _audio_stream_active = False
     _audio = None
     _stream = None
     _callbacks = []
@@ -35,82 +44,79 @@ class AudioInputSource:
     _volume_filter = ExpFilter(-90, alpha_decay=0.99, alpha_rise=0.99)
     _subscriber_threshold = 0
     _timer = None
+    _watchdog_timer = None
+    _last_active = None
+    _last_device_name = None
+    _class_lock = threading.RLock()
+    _activating = False
+    _device_list_cache = None
 
-    @staticmethod
-    def device_index_validator(val):
+    @classmethod
+    def refresh_device_list(cls):
         """
-        Validates device index in case the saved setting is no longer valid
-        """
-        if val in AudioInputSource.valid_device_indexes():
-            return val
-        else:
-            return AudioInputSource.default_device_index()
+        Force sounddevice/PortAudio to rescan audio devices.
+        PortAudio caches the device list at initialization, so hotplugged USB
+        devices are only discovered after re-initialization.
 
-    @staticmethod
-    def valid_device_indexes():
+        Active streams are safely stopped before PortAudio is terminated.
         """
-        A list of integers corresponding to valid input devices
-        """
-        return tuple(AudioInputSource.input_devices().keys())
-
-    @staticmethod
-    def audio_input_device_exists():
-        """
-        Returns True if there are valid input devices
-        """
-        return len(AudioInputSource.valid_device_indexes()) > 0
-
-    @staticmethod
-    def default_device_index():
-        """
-        Finds the WASAPI loopback device index of the default output device if it exists
-        If it does not exist, return the default input device index
-        Returns:
-            integer: the sounddevice device index to use for audio input
-        """
-        device_list = sd.query_devices()
-        default_output_device = sd.default.device["output"]
-        # target device should be the name of the default_output device plus " [Loopback]"
-        target_device = (
-            f"{device_list[default_output_device]['name']} [Loopback]"
-        )
-        # We need to run over the device list looking for the target device
-        # NOTE: Some sound drivers truncate the device name, so we may not find a match
-        for device_index, device in enumerate(device_list):
-            if device["name"] == target_device:
-                # Return the loopback device index
-                _LOGGER.debug(
-                    f"Default audio loopback device found: {device['name']}"
-                )
-                return device_index
-        # If we don't match a Loopback device matching output found - return the default input device index
-        default_input_device_idx = sd.default.device["input"]
-        # The default input device index is not always valid (i.e no default input devices)
-        if default_input_device_idx in AudioInputSource.valid_device_indexes():
-            _LOGGER.debug(
-                "No default audio loopback device found. Using default input device."
-            )
-            return default_input_device_idx
-        else:
-            # Return the first valid input device index if we can't find a valid default input device
-            if len(AudioInputSource.valid_device_indexes()) > 0:
-                _LOGGER.debug(
-                    "No valid default audio input device found. Using first valid input device."
-                )
-                return next(iter(AudioInputSource.valid_device_indexes()))
-            else:
+        deadline = time.monotonic() + 10.0
+        while True:
+            with cls._class_lock:
+                if not cls._activating:
+                    cls._activating = True
+                    break
+            if time.monotonic() > deadline:
                 _LOGGER.warning(
-                    "No valid audio input devices found. Unable to use audio reactive effects."
+                    "Timed out waiting for activation before audio device list refresh"
                 )
-                return None
+                return False
+            time.sleep(0.05)
+
+        try:
+            stream_to_close = None
+            with cls._class_lock:
+                was_active = cls._audio_stream_active
+                if was_active:
+                    _LOGGER.info("Stopping audio stream before device list refresh...")
+                    stream_to_close = cls._stream
+                    cls._stream = None
+                    cls._audio_stream_active = False
+
+            if stream_to_close is not None:
+                for op in (stream_to_close.stop, stream_to_close.close):
+                    try:
+                        op()
+                    except Exception as e:
+                        _LOGGER.debug("Error closing stream during refresh: %s", e)
+
+            try:
+                sd._terminate()
+                sd._initialize()
+                cls._device_list_cache = None
+                _LOGGER.info("Audio device list refreshed successfully")
+            except Exception as e:
+                _LOGGER.warning("Failed to refresh audio device list: %s", e)
+
+            return was_active
+        finally:
+            with cls._class_lock:
+                cls._activating = False
 
     @staticmethod
     def query_hostapis():
-        return sd.query_hostapis() + ({"name": "WEB AUDIO"},)
+        try:
+            return sd.query_hostapis() + ({"name": "WEB AUDIO"},)
+        except (sd.PortAudioError, OSError):
+            return ({"name": "WEB AUDIO"},)
 
     @staticmethod
     def query_devices():
-        return sd.query_devices() + tuple(
+        try:
+            devices = sd.query_devices()
+        except (sd.PortAudioError, OSError):
+            devices = ()
+        return devices + tuple(
             {
                 "hostapi": len(AudioInputSource.query_hostapis()) - 1,
                 "name": f"{client}",
@@ -128,19 +134,172 @@ class AudioInputSource:
             idx: f"{hostapis[device['hostapi']]['name']}: {device['name']}"
             for idx, device in enumerate(devices)
             if (
-                device["max_input_channels"] > 0
-                and "asio" not in device["name"].lower()
+                device.get("max_input_channels", 0) > 0
+                and "asio" not in device.get("name", "").lower()
             )
         }
+
+    @staticmethod
+    def valid_device_indexes():
+        return tuple(AudioInputSource.input_devices().keys())
+
+    @staticmethod
+    def audio_input_device_exists():
+        return len(AudioInputSource.valid_device_indexes()) > 0
+
+    @classmethod
+    def get_device_index_by_name(cls, device_name: str) -> int:
+        """
+        Find device index by name string.
+        Tries exact match first, then longest substring match (handling PortAudio truncation).
+        """
+        if not device_name:
+            return -1
+
+        devices = cls.input_devices()
+
+        # Exact match
+        for key, value in devices.items():
+            if device_name == value:
+                return key
+
+        # Partial / truncated match (handle driver name truncation)
+        best_match_idx = -1
+        best_match_len = 0
+        for key, value in devices.items():
+            if device_name in value or value in device_name:
+                match_len = min(len(device_name), len(value))
+                if match_len > best_match_len:
+                    best_match_idx = key
+                    best_match_len = match_len
+
+        if best_match_idx != -1:
+            _LOGGER.debug(
+                "Matched device by partial name: '%s' -> '%s' (index %s)",
+                device_name,
+                devices.get(best_match_idx),
+                best_match_idx,
+            )
+            return best_match_idx
+
+        return -1
+
+    @classmethod
+    def rank_input_devices(cls, prefer_mic=True, require_loopback=False):
+        """
+        Rank all available input devices to always select the most working mic.
+
+        Ranking factors:
+        1. Host API reliability: WASAPI > DirectSound > MME > WDM-KS
+           (WDM-KS is penalized because it frequently stalls on 0 frames or locks exclusively).
+        2. Device type:
+           If prefer_mic: prioritize devices with 'Microphone', 'Mic', 'Headset', 'USB',
+                          deprioritize '[Loopback]'.
+           If require_loopback: prioritize '[Loopback]'.
+        3. OS Default Input status: bonus score if designated as OS default input.
+        """
+        devices = cls.query_devices()
+        hostapis = cls.query_hostapis()
+        valid = cls.valid_device_indexes()
+
+        default_input_idx = None
+        try:
+            default_input_idx = sd.default.device["input"]
+        except (sd.PortAudioError, OSError, KeyError, TypeError):
+            pass
+
+        scores = []
+        for idx in valid:
+            if idx >= len(devices):
+                continue
+            d = devices[idx]
+            name = d.get("name", "").lower()
+            api_name = hostapis[d["hostapi"]]["name"] if d["hostapi"] < len(hostapis) else ""
+
+            score = 0
+
+            # Host API scoring
+            if "wasapi" in api_name.lower():
+                score += 40
+            elif "directsound" in api_name.lower():
+                score += 30
+            elif "mme" in api_name.lower():
+                score += 20
+            elif "wdm-ks" in api_name.lower():
+                # WDM-KS exclusive mode often hangs or delivers 0 frames in PortAudio
+                score -= 20
+
+            # Default device bonus
+            if idx == default_input_idx:
+                score += 35
+
+            # Name / capability scoring
+            is_loopback = "[loopback]" in name or "loopback" in name
+            if require_loopback:
+                if is_loopback:
+                    score += 100
+                else:
+                    score -= 50
+            elif prefer_mic:
+                if is_loopback:
+                    score -= 60
+                if any(w in name for w in ("microphone", "mic")):
+                    score += 50
+                elif any(w in name for w in ("headset", "singing machine", "usb")):
+                    score += 40
+                elif any(w in name for w in ("input", "realtek")):
+                    score += 20
+                if "mapper" in name:
+                    score -= 15
+
+            scores.append((score, idx))
+
+        scores.sort(key=lambda s: s[0], reverse=True)
+        return [idx for _, idx in scores]
+
+    @classmethod
+    def default_device_index(cls, prefer_mic=False):
+        """
+        Determine default device index.
+        If prefer_mic is False, checks for WASAPI Loopback first.
+        Otherwise (or if Loopback is not found), chooses the best working real microphone.
+        """
+        try:
+            device_list = sd.query_devices()
+            default_output_device = sd.default.device["output"]
+            default_input_device_idx = sd.default.device["input"]
+        except (sd.PortAudioError, OSError):
+            return None
+
+        valid = cls.valid_device_indexes()
+
+        if not prefer_mic and 0 <= default_output_device < len(device_list):
+            target_device = f"{device_list[default_output_device]['name']} [Loopback]"
+            for device_index, device in enumerate(device_list):
+                if device_index in valid and device.get("name") == target_device:
+                    _LOGGER.debug("Default loopback device found: %s", device["name"])
+                    return device_index
+
+        if default_input_device_idx in valid:
+            return default_input_device_idx
+
+        ranked = cls.rank_input_devices(prefer_mic=prefer_mic)
+        if ranked:
+            return ranked[0]
+
+        return next(iter(valid), None)
+
+    @staticmethod
+    def device_index_validator(val):
+        valid = AudioInputSource.valid_device_indexes()
+        if val in valid:
+            return val
+        return AudioInputSource.default_device_index()
 
     @staticmethod
     @property
     def AUDIO_CONFIG_SCHEMA():
         default_device_index = AudioInputSource.default_device_index()
-        valid_device_indexes = AudioInputSource.valid_device_indexes()
-        input_devices = AudioInputSource.input_devices()
-        melbanks = Melbanks.CONFIG_SCHEMA
-        audio_analysis = AudioAnalysisSource.CONFIG_SCHEMA
         return vol.Schema(
             {
                 vol.Optional("sample_rate", default=60): int,
@@ -152,6 +311,8 @@ class AudioInputSource:
                 vol.Optional(
                     "audio_device", default=default_device_index
                 ): AudioInputSource.device_index_validator,
+                vol.Optional("audio_device_name", default=""): str,
+                vol.Optional("prefer_default_input", default=False): bool,
                 vol.Optional(
                     "delay_ms",
                     default=0,
@@ -163,246 +324,588 @@ class AudioInputSource:
 
     def __init__(self, ledfx, config):
         self._ledfx = ledfx
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._callbacks = []
+        self._stream = None
+        self._is_activated = False
+        self._timer = None
+        self._watchdog_timer = None
+        self._active_device_index = None
+        self._active_device_name = None
+        self._preferred_device_missing = False
+        self._shutting_down = False
+        self._last_sample_at = None
+        self._audio_failures = 0
+        self._stalled_devices = {}
+        self._volume_filter = ExpFilter(-90, alpha_decay=0.99, alpha_rise=0.99)
         self.update_config(config)
 
         def shutdown_event(e):
-            # We give the rest of LedFx a second to shutdown before we deactivate the audio subsystem.
-            # This is to prevent LedFx hanging on shutdown if the audio subsystem is still running while
-            # effects are being unloaded. This is a bit hacky but it works.
-            self._timer = threading.Timer(0.5, self.check_and_deactivate)
+            self._shutting_down = True
+            self._cancel_watchdog()
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = threading.Timer(0.5, self.deactivate)
+            self._timer.daemon = True
             self._timer.start()
 
         self._ledfx.events.add_listener(shutdown_event, Event.LEDFX_SHUTDOWN)
 
-    def update_config(self, config):
-        """Deactivate the audio, update the config, the reactivate"""
-        old_input_device = False
-        if hasattr(self, "_config"):
-            old_input_device = self._config["audio_device"]
+    def _resolve_device_from_name(self):
+        """
+        Resolve the audio device by name from config.
+        Called at startup / config-update to handle index drift across restarts and reconnects.
+        """
+        saved_name = self._config.get("audio_device_name")
+        saved_idx = self._config.get("audio_device")
 
-        if self._is_activated:
-            self.deactivate()
-        self._config = self.AUDIO_CONFIG_SCHEMA.fget()(config)
-        if len(self._callbacks) != 0:
-            self.activate()
-        if (
-            old_input_device
-            and self._config["audio_device"] is not old_input_device
-        ):
-            self._ledfx.events.fire_event(
-                AudioDeviceChangeEvent(
-                    self.input_devices()[self._config["audio_device"]]
+        devices = self.input_devices()
+
+        if saved_name:
+            # 1. Fast path: saved index matches preferred name
+            if saved_idx in devices and devices[saved_idx] == saved_name:
+                self._preferred_device_missing = False
+                _LOGGER.debug("Audio device '%s' confirmed at index %s", saved_name, saved_idx)
+                return
+
+            # 2. Index shifted: search by name
+            found_idx = self.get_device_index_by_name(saved_name)
+            if found_idx != -1:
+                _LOGGER.info(
+                    "Audio device '%s' moved from index %s to %s",
+                    saved_name, saved_idx, found_idx,
                 )
+                self._config["audio_device"] = found_idx
+                self._preferred_device_missing = False
+                self._persist_config()
+                return
+
+            # 3. Preferred device not found: device disconnected / unavailable
+            _LOGGER.warning(
+                "Preferred audio device '%s' not found. Using most working fallback mic.",
+                saved_name,
             )
-        self._ledfx.config["audio"] = self._config
+            self._preferred_device_missing = True
+            fallback_idx = self.find_best_working_device()
+            self._config["audio_device"] = fallback_idx
+            self._persist_config()
+            return
+
+        # No name saved (legacy config or first run)
+        if saved_idx not in devices:
+            fallback_idx = self.find_best_working_device()
+            self._config["audio_device"] = fallback_idx
+            self._persist_config()
+
+    @classmethod
+    def find_best_working_device_for_system(cls, prefer_mic=True, preferred_name=None):
+        """
+        Find the most working audio input device on the system, testing candidates
+        to guarantee it can actually open and stream audio.
+        """
+        valid = cls.valid_device_indexes()
+
+        candidates = []
+        if preferred_name:
+            p_idx = cls.get_device_index_by_name(preferred_name)
+            if p_idx in valid:
+                candidates.append(p_idx)
+
+        for c in cls.rank_input_devices(prefer_mic=prefer_mic):
+            if c not in candidates:
+                candidates.append(c)
+
+        # Probe candidate devices to find the first one passing settings check
+        for cand in candidates:
+            try:
+                d = sd.query_devices(cand)
+                samplerate_val = int(d.get("default_samplerate", 44100))
+                sd.check_input_settings(device=cand, channels=1, samplerate=samplerate_val)
+                return cand
+            except Exception as e:
+                _LOGGER.debug("Candidate device [%s] probe failed: %s", cand, e)
+                continue
+
+        return candidates[0] if candidates else cls.default_device_index(prefer_mic=prefer_mic)
+
+    def find_best_working_device(self, prefer_mic=None):
+        """
+        Find the most working audio input device, testing candidates to guarantee
+        it can actually open and stream audio.
+        """
+        if prefer_mic is None:
+            prefer_mic = (
+                self._config.get("prefer_default_input", True)
+                if hasattr(self, "_config") and isinstance(self._config, dict)
+                else True
+            )
+
+        preferred_name = (
+            self._config.get("audio_device_name")
+            if hasattr(self, "_config") and isinstance(self._config, dict)
+            else None
+        )
+        return self.find_best_working_device_for_system(
+            prefer_mic=prefer_mic, preferred_name=preferred_name
+        )
+
+    def _persist_config(self):
+        """Sync audio config to central config and save to disk."""
+        if hasattr(self, "_ledfx") and self._ledfx:
+            self._ledfx.config["audio"] = self._config
+            config_dir = getattr(self._ledfx, "config_dir", None)
+            if config_dir and os.path.isdir(config_dir):
+                try:
+                    save_config(
+                        config=self._ledfx.config,
+                        config_dir=config_dir,
+                    )
+                except Exception as e:
+                    _LOGGER.warning("Failed to persist audio config: %s", e)
+
+    def _persist_active_device_config(self):
+        """Persist active device, upgrading legacy configs without a name."""
+        if self._active_device_index is not None:
+            self._config["audio_device"] = self._active_device_index
+            if not self._config.get("audio_device_name"):
+                self._config["audio_device_name"] = (
+                    self._active_device_name
+                    or self.input_devices().get(self._active_device_index, "")
+                )
+            self._persist_config()
+
+    def update_config(self, config):
+        """Deactivate audio, update config with partial merge, then reactivate."""
+        with self.lock:
+            incoming = dict(config)
+            old_device = self._config.get("audio_device") if hasattr(self, "_config") else None
+            old_name = self._config.get("audio_device_name") if hasattr(self, "_config") else None
+
+            # Detect explicit selection
+            explicit_device_change = (
+                old_device is not None
+                and "audio_device" in incoming
+                and incoming["audio_device"] != old_device
+            )
+
+            # Base config starts with existing config so partial updates (e.g. delay_ms)
+            # do not wipe device index or preferred name.
+            base = dict(self._config) if hasattr(self, "_config") and self._config else {}
+
+            if explicit_device_change and "audio_device_name" not in incoming:
+                base["audio_device_name"] = self.input_devices().get(
+                    incoming["audio_device"], ""
+                )
+                self._preferred_device_missing = False
+
+            config = {**base, **incoming}
+            if explicit_device_change and "audio_device_name" not in incoming:
+                config["audio_device_name"] = base.get("audio_device_name", "")
+            if explicit_device_change:
+                self._stalled_devices.pop(config.get("audio_device_name", ""), None)
+
+            new_config = self.AUDIO_CONFIG_SCHEMA.fget()(config)
+
+            device_changing = (
+                old_device is not None
+                and new_config.get("audio_device") != old_device
+            )
+            pipeline_keys = ("delay_ms", "sample_rate", "fft_size", "mic_rate")
+            pipeline_changing = (
+                hasattr(self, "_config")
+                and any(self._config.get(k) != new_config.get(k) for k in pipeline_keys)
+            )
+
+            if self._is_activated and (device_changing or pipeline_changing):
+                self.deactivate()
+
+            self._config = new_config
+            self._resolve_device_from_name()
+            self._prepare_audio()
+
+            if len(self._callbacks) > self._subscriber_threshold and not self._is_activated:
+                self.activate()
+
+            new_device = self._config.get("audio_device")
+            if (
+                old_device is not None
+                and new_device != old_device
+                and new_device in self.input_devices()
+            ):
+                self._ledfx.events.fire_event(
+                    AudioDeviceChangeEvent(self.input_devices()[new_device])
+                )
+
+            self._persist_config()
 
     def activate(self):
-        if self._audio is None:
-            try:
-                self._audio = sd
-            except OSError as Error:
-                _LOGGER.critical(f"Sounddevice error: {Error}. Shutting down.")
-                self._ledfx.stop()
+        """Atomic stream activation with re-entry guard."""
+        with AudioInputSource._class_lock:
+            if AudioInputSource._activating:
+                _LOGGER.warning("activate() re-entry blocked")
+                return
+            AudioInputSource._activating = True
+        try:
+            self._activate_inner()
+        finally:
+            with AudioInputSource._class_lock:
+                AudioInputSource._activating = False
 
-        # Enumerate all of the input devices and find the one matching the
-        # configured host api and device name
-        input_devices = self.query_devices()
-        hostapis = self.query_hostapis()
-        default_device = self.default_device_index()
-        if default_device is None:
-            # There are no valid audio input devices, so we can't activate the audio source.
-            # We should never get here, as we check for devices on start-up.
-            # This likely just captures if a device is removed after start-up.
-            _LOGGER.warning(
-                "Audio input device not found. Unable to activate audio source. Deactivating."
-            )
-            self.deactivate()
+    def _activate_inner(self):
+        if self._shutting_down or self._is_activated:
             return
-        valid_device_indexes = self.valid_device_indexes()
-        device_idx = self._config["audio_device"]
 
-        if device_idx > max(valid_device_indexes):
-            _LOGGER.warning(
-                f"Invalid audio device index: {device_idx}. Reverting to default input device."
-            )
-            device_idx = default_device
+        if self._audio is None:
+            self._audio = sd
 
-        elif device_idx not in valid_device_indexes:
-            _LOGGER.warning(
-                f"Audio device {input_devices[device_idx]['name']} has no input channels. Reverting to default input device."
-            )
-            device_idx = default_device
+        device_idx = self._config.get("audio_device")
+        valid = self.valid_device_indexes()
 
-        # Setup a pre-emphasis filter to balance the input volume of lows to highs
-        self.pre_emphasis = aubio.digital_filter(3)
-        # depending on the coeffs type, we need to use different pre_emphasis values to make em work better. allegedly.
-        selected_coeff = self._ledfx.config["melbanks"]["coeffs_type"]
-        if selected_coeff == "matt_mel":
-            _LOGGER.debug("Using matt_mel settings for pre-emphasis.")
-            self.pre_emphasis.set_biquad(
-                0.8268, -1.6536, 0.8268, -1.6536, 0.6536
-            )
-        elif selected_coeff == "scott_mel":
-            _LOGGER.debug("Using scott_mel settings for pre-emphasis.")
-            self.pre_emphasis.set_biquad(
-                1.3662, -1.9256, 0.5621, -1.9256, 0.9283
-            )
-        else:
-            _LOGGER.debug("Using generic settings for pre-emphasis")
-            self.pre_emphasis.set_biquad(
-                0.85870, -1.71740, 0.85870, -1.71605, 0.71874
-            )
+        if device_idx not in valid:
+            device_idx = self.find_best_working_device()
+            self._config["audio_device"] = device_idx
 
-        freq_domain_length = (self._config["fft_size"] // 2) + 1
+        self._prepare_audio()
 
-        self._raw_audio_sample = np.zeros(
-            MIC_RATE // self._config["sample_rate"],
-            dtype=np.float32,
-        )
+        # Step 1: Try configured device
+        if self.try_open_device(device_idx, reinit=False):
+            self._persist_active_device_config()
+            self._schedule_watchdog()
+            return
 
-        # Setup the phase vocoder to perform a windowed FFT
-        self._phase_vocoder = aubio.pvoc(
-            self._config["fft_size"],
-            MIC_RATE // self._config["sample_rate"],
-        )
-        self._frequency_domain_null = aubio.cvec(self._config["fft_size"])
-        self._frequency_domain = self._frequency_domain_null
-        self._frequency_domain_x = np.linspace(
-            0,
-            MIC_RATE,
-            freq_domain_length,
-        )
+        # Step 2: Reinit PortAudio and retry configured device (clears poisoned driver state)
+        _LOGGER.info("Reinitializing PortAudio and retrying device [%s]...", device_idx)
+        if self.try_open_device(device_idx, reinit=True):
+            self._persist_active_device_config()
+            self._schedule_watchdog()
+            return
 
-        samples_to_delay = int(
-            0.001 * self._config["delay_ms"] * self._config["sample_rate"]
-        )
-        if samples_to_delay:
-            self.delay_queue = queue.Queue(maxsize=samples_to_delay)
-        else:
-            self.delay_queue = None
-
-        def open_audio_stream(device_idx):
-            device = input_devices[device_idx]
-            ch = 1
-            if hostapis[device["hostapi"]]["name"] == "Windows WASAPI":
-                if "Loopback" in device["name"]:
-                    ch = 2
-
-            if hostapis[device["hostapi"]]["name"] == "WEB AUDIO":
-                ledfx.api.websocket.ACTIVE_AUDIO_STREAM = self._stream = (
-                    WebAudioStream(
-                        device["client"], self._audio_sample_callback
-                    )
+        # Step 3: Advance to ranked working devices until one succeeds
+        _LOGGER.warning("Configured device [%s] failed. Searching for most working alternative...", device_idx)
+        ranked = self.rank_input_devices(prefer_mic=True)
+        for cand in ranked:
+            if cand == device_idx:
+                continue
+            if self.try_open_device(cand, reinit=False):
+                _LOGGER.info(
+                    "Fell back to working audio device [%s]: %s",
+                    cand, self._active_device_name,
                 )
-            else:
-                self._stream = self._audio.InputStream(
-                    samplerate=int(device["default_samplerate"]),
-                    device=device_idx,
-                    channels=ch,
-                    callback=self._audio_sample_callback,
-                    dtype=np.float32,
-                    latency="low",
-                    blocksize=int(
-                        device["default_samplerate"]
-                        / self._config["sample_rate"]
-                    ),
-                )
+                self._config["audio_device"] = cand
+                self._preferred_device_missing = True
+                self._persist_config()
+                self._schedule_watchdog()
+                return
 
-            self.resampler = samplerate.Resampler("sinc_fastest", channels=1)
+        self._audio_failures += 1
+        _LOGGER.warning("All audio devices failed to open. Will retry in background.")
+        self.deactivate()
+        self._schedule_watchdog(delay=5.0)
 
-            _LOGGER.info(
-                f"Audio source opened: {hostapis[device['hostapi']]['name']}: {device.get('name', device.get('client'))}"
-            )
+    def try_open_device(self, dev_idx, reinit=False) -> bool:
+        if dev_idx is None or dev_idx not in self.valid_device_indexes():
+            return False
+        if self._stalled_devices:
+            name = self.input_devices().get(dev_idx, "")
+            if time.monotonic() < self._stalled_devices.get(name, 0):
+                return False
+            self._stalled_devices.pop(name, None)
 
-            self._stream.start()
+        if reinit:
+            self._close_stream()
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception as e:
+                _LOGGER.warning("PortAudio reinit failed: %s", e)
+                return False
 
         try:
-            open_audio_stream(device_idx)
+            self._open_audio_stream(dev_idx)
             self._is_activated = True
-        except OSError as e:
-            _LOGGER.critical(
-                f"Unable to open Audio Device: {e} - please retry."
+            with AudioInputSource._class_lock:
+                AudioInputSource._stream = self._stream
+                AudioInputSource._audio_stream_active = True
+                AudioInputSource._last_active = dev_idx
+                AudioInputSource._last_device_name = self._active_device_name
+            return True
+        except (sd.PortAudioError, OSError, ValueError, IndexError) as err:
+            _LOGGER.warning("Audio device [%s] failed to open: %s", dev_idx, err)
+            self._close_stream()
+            return False
+
+    def _open_audio_stream(self, device_idx):
+        devices = self.query_devices()
+        hostapis = self.query_hostapis()
+        device = devices[device_idx]
+        api_name = hostapis[device["hostapi"]]["name"]
+
+        ch = 1
+        if api_name == "Windows WASAPI" and "Loopback" in device.get("name", ""):
+            ch = min(2, device.get("max_input_channels", 2))
+
+        if api_name == "WEB AUDIO":
+            ledfx.api.websocket.ACTIVE_AUDIO_STREAM = self._stream = (
+                WebAudioStream(device["client"], self._audio_sample_callback)
             )
-            self.deactivate()
-        except sd.PortAudioError as e:
-            _LOGGER.error(f"{e}, Reverting to default input device")
-            open_audio_stream(default_device)
+        else:
+            samplerate_val = int(device.get("default_samplerate", 44100))
+            self._stream = self._audio.InputStream(
+                samplerate=samplerate_val,
+                device=device_idx,
+                channels=ch,
+                callback=self._audio_sample_callback,
+                dtype=np.float32,
+                latency="low",
+                blocksize=int(samplerate_val / self._config["sample_rate"]),
+            )
+
+        self.resampler = samplerate.Resampler("sinc_fastest", channels=1)
+        self._stream.start()
+
+        self._last_sample_at = time.monotonic()
+        self._active_device_index = device_idx
+        dev_name = device.get("name", device.get("client", f"index {device_idx}"))
+        self._active_device_name = f"{api_name}: {dev_name}"
+
+        latency = getattr(self._stream, "latency", None)
+        self._input_latency_ms = (
+            round(float(latency) * 1000, 2) if latency is not None else None
+        )
+        _LOGGER.info("Audio source opened: %s", self._active_device_name)
+
+    def _close_stream(self):
+        stream = self._stream
+        self._stream = None
+        self._is_activated = False
+        self._active_device_index = None
+        self._active_device_name = None
+        self._input_latency_ms = None
+
+        with AudioInputSource._class_lock:
+            AudioInputSource._stream = None
+            AudioInputSource._audio_stream_active = False
+
+        if stream is not None:
+            for op in (stream.stop, stream.close):
+                try:
+                    op()
+                except (sd.PortAudioError, OSError):
+                    _LOGGER.debug("Audio stream could not close cleanly", exc_info=True)
 
     def deactivate(self):
         with self.lock:
-            if self._stream:
-                self._stream.stop()
-                self._stream.close()
-                self._stream = None
-            self._is_activated = False
+            self._cancel_watchdog()
+            self._close_stream()
         _LOGGER.info("Audio source closed.")
+
+    def refresh_devices(self):
+        """API compatibility hook for /api/audio/devices/refresh."""
+        return self.handle_device_list_change()
+
+    def handle_device_list_change(self):
+        """
+        Handle system audio device changes (hotplug connect/disconnect).
+        Safely stops stream, rescans PortAudio, recovers preferred device by name
+        (or selects the best working fallback mic), and reactivates stream.
+        """
+        with self.lock:
+            if self._shutting_down:
+                return {"recovered": False, "active": self._is_activated,
+                        "device": self._config.get("audio_device")}
+            return self._refresh_and_reconnect()
+
+    def _refresh_and_reconnect(self):
+        was_active = self._is_activated
+        if was_active:
+            self._close_stream()
+        was_active = self.refresh_device_list() or was_active
+
+        preferred_name = self._config.get("audio_device_name")
+        with AudioInputSource._class_lock:
+            if not preferred_name:
+                preferred_name = AudioInputSource._last_device_name
+
+        found_idx = self.get_device_index_by_name(preferred_name) if preferred_name else -1
+        old_idx = self._config.get("audio_device")
+
+        if found_idx != -1:
+            _LOGGER.info(
+                "Audio device '%s' recovered at index %s (was %s)",
+                preferred_name, found_idx, old_idx,
+            )
+            self._config["audio_device"] = found_idx
+            self._preferred_device_missing = False
+        else:
+            if preferred_name:
+                _LOGGER.warning(
+                    "Audio device '%s' no longer available. Selecting most working mic.",
+                    preferred_name,
+                )
+                self._preferred_device_missing = True
+            fallback_idx = self.find_best_working_device()
+            _LOGGER.info("Using fallback device at index %s", fallback_idx)
+            self._config["audio_device"] = fallback_idx
+
+        if old_idx != self._config.get("audio_device"):
+            self._persist_config()
+
+        if was_active or len(self._callbacks) > self._subscriber_threshold:
+            try:
+                _LOGGER.info("Reactivating audio stream after device list change...")
+                self.activate()
+            except Exception as e:
+                _LOGGER.error("Failed to reactivate audio stream: %s", e)
+                self._schedule_watchdog(delay=5.0)
+
+        if old_idx != self._config.get("audio_device"):
+            new_name = self.input_devices().get(self._config.get("audio_device"), "")
+            self._ledfx.events.fire_event(AudioDeviceChangeEvent(new_name))
+
+        return {"recovered": True, "active": self._is_activated, "device": self._config.get("audio_device")}
+
+    def _schedule_watchdog(self, delay=2.5):
+        if self._shutting_down or self._watchdog_timer is not None:
+            return
+        if len(self._callbacks) <= self._subscriber_threshold and not self._is_activated:
+            return
+        self._watchdog_timer = threading.Timer(delay, self._check_audio_health)
+        self._watchdog_timer.daemon = True
+        self._watchdog_timer.start()
+
+    def _cancel_watchdog(self):
+        if self._watchdog_timer is not None:
+            self._watchdog_timer.cancel()
+            self._watchdog_timer = None
+
+    def _check_audio_health(self):
+        """
+        Background health watchdog.
+        Detects silent / zero-sample stalls (devices that open but deliver no data),
+        disconnected streams, and auto-restores preferred devices when reconnected.
+        """
+        publish_silence = False
+        with self.lock:
+            self._watchdog_timer = None
+            if self._shutting_down or len(self._callbacks) <= self._subscriber_threshold:
+                return
+
+            if self._is_activated and self._stream is not None:
+                try:
+                    healthy = getattr(self._stream, "active", True)
+                except (sd.PortAudioError, OSError):
+                    healthy = False
+                if self._last_sample_at is not None:
+                    now = time.monotonic()
+                    silence_duration = now - self._last_sample_at
+                    if silence_duration > AUDIO_STALL_SECONDS:
+                        _LOGGER.warning(
+                            "Audio input stream stalled (no frames for %.1fs). Recovering...",
+                            silence_duration,
+                        )
+                        name = self._active_device_name
+                        if name and not name.startswith("WEB AUDIO:"):
+                            self._stalled_devices[name] = now + AUDIO_STALL_RETRY_SECONDS
+                        self._audio_failures += 1
+                        healthy = False
+
+                # If on fallback, check if preferred device has returned
+                preferred_name = self._config.get("audio_device_name")
+                if (preferred_name and self._preferred_device_missing
+                        and time.monotonic() >= self._stalled_devices.get(preferred_name, 0)):
+                    found = self.get_device_index_by_name(preferred_name)
+                    if found != -1 and found != self._active_device_index:
+                        _LOGGER.info(
+                            "Preferred audio device '%s' has returned! Reconnecting...",
+                            preferred_name,
+                        )
+                        healthy = False
+
+                if not healthy:
+                    self._close_stream()
+
+            if not self._is_activated:
+                self.handle_device_list_change()
+                if not self._is_activated:
+                    publish_silence = True
+
+            self._schedule_watchdog()
+
+        if publish_silence and not self._is_activated:
+            if hasattr(self, "_raw_audio_sample"):
+                self._raw_audio_sample.fill(0)
+                self.pre_process_audio()
+                self._invalidate_caches()
+                self._invoke_callbacks()
 
     def subscribe(self, callback):
         """Registers a callback with the input source"""
-        self._callbacks.append(callback)
-        if len(self._callbacks) > 0 and not self._is_activated:
-            self.activate()
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+        with self.lock:
+            if callback not in self._callbacks:
+                self._callbacks.append(callback)
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if len(self._callbacks) > self._subscriber_threshold:
+                if not self._is_activated:
+                    self.activate()
+                self._schedule_watchdog()
 
     def unsubscribe(self, callback):
         """Unregisters a callback with the input source"""
-        if callback in self._callbacks:
-            self._callbacks.remove(callback)
-        if (
-            len(self._callbacks) <= self._subscriber_threshold
-            and self._is_activated
-        ):
-            if self._timer is not None:
-                self._timer.cancel()
-            self._timer = threading.Timer(5.0, self.check_and_deactivate)
-            self._timer.start()
+        with self.lock:
+            if callback in self._callbacks:
+                self._callbacks.remove(callback)
+            if len(self._callbacks) <= self._subscriber_threshold:
+                if self._timer is not None:
+                    self._timer.cancel()
+                self._timer = threading.Timer(5.0, self.check_and_deactivate)
+                self._timer.daemon = True
+                self._timer.start()
 
     def check_and_deactivate(self):
-        if self._timer is not None:
-            self._timer.cancel()
-        self._timer = None
-        if (
-            len(self._callbacks) <= self._subscriber_threshold
-            and self._is_activated
-        ):
-            self.deactivate()
-
-    def get_device_index_by_name(self, device_name: str):
-        for key, value in self.input_devices().items():
-            if device_name == value:
-                return key
-        return -1
+        with self.lock:
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = None
+            if len(self._callbacks) <= self._subscriber_threshold and self._is_activated:
+                self.deactivate()
 
     def _audio_sample_callback(self, in_data, frame_count, time_info, status):
         """Callback for when a new audio sample is acquired"""
-        # time_start = time.time()
-        # self._raw_audio_sample = np.frombuffer(in_data, dtype=np.float32)
-        raw_sample = np.frombuffer(in_data, dtype=np.float32)
+        # Downmix stereo or multi-channel audio to mono
+        if isinstance(in_data, np.ndarray):
+            raw_sample = np.asarray(in_data, dtype=np.float32)
+            if raw_sample.ndim == 2:
+                raw_sample = raw_sample.mean(axis=1)
+        else:
+            raw_sample = np.frombuffer(in_data, dtype=np.float32)
 
         in_sample_len = len(raw_sample)
+        if not in_sample_len:
+            return
         out_sample_len = MIC_RATE // self._config["sample_rate"]
 
         if in_sample_len != out_sample_len:
-            # Simple resampling
             processed_audio_sample = self.resampler.process(
                 raw_sample,
-                # MIC_RATE / self._stream.samplerate
                 out_sample_len / in_sample_len,
-                # end_of_input=True
             )
         else:
             processed_audio_sample = raw_sample
 
         if len(processed_audio_sample) != out_sample_len:
             _LOGGER.debug(
-                f"Discarded malformed audio frame - {len(processed_audio_sample)} samples, expected {out_sample_len}"
+                "Discarded malformed audio frame - %s samples, expected %s",
+                len(processed_audio_sample),
+                out_sample_len,
             )
             return
 
-        # handle delaying the audio with the queue
+        self._last_sample_at = time.monotonic()
+        self._audio_failures = 0
+
+        # Handle delaying audio with the queue
         if self.delay_queue:
             try:
                 self.delay_queue.put_nowait(processed_audio_sample)
@@ -418,54 +921,66 @@ class AudioInputSource:
             self._invalidate_caches()
             self._invoke_callbacks()
 
-        # print(f"Core Audio Processing Latency {round(time.time()-time_start, 3)} s")
-        # return self._raw_audio_sample
-
     def _invoke_callbacks(self):
         """Notifies all clients of the new data"""
-        for callback in self._callbacks:
-            callback()
+        for callback in tuple(self._callbacks):
+            try:
+                callback()
+            except Exception as e:
+                _LOGGER.error("Audio subscriber callback failed: %s", e)
 
     def _invalidate_caches(self):
-        """Invalidates the necessary cache"""
         pass
 
-    def pre_process_audio(self):
-        """
-        Pre-processing stage that will run on every sample, only
-        core functionality that will be used for every audio effect
-        should be done here. Everything else should be deferred until
-        queried by an effect.
-        """
-        # clean up nans that have been mysteriously appearing..
-        self._raw_audio_sample[np.isnan(self._raw_audio_sample)] = 0
+    def _prepare_audio(self):
+        self.pre_emphasis = aubio.digital_filter(3)
+        selected_coeff = "matt_mel"
+        if hasattr(self, "_ledfx") and self._ledfx and hasattr(self._ledfx, "config"):
+            selected_coeff = self._ledfx.config.get("melbanks", {}).get("coeffs_type", "matt_mel")
+        if selected_coeff == "matt_mel":
+            self.pre_emphasis.set_biquad(0.8268, -1.6536, 0.8268, -1.6536, 0.6536)
+        elif selected_coeff == "scott_mel":
+            self.pre_emphasis.set_biquad(1.3662, -1.9256, 0.5621, -1.9256, 0.9283)
+        else:
+            self.pre_emphasis.set_biquad(0.85870, -1.71740, 0.85870, -1.71605, 0.71874)
 
-        # Calculate the current volume for silence detection
+        freq_domain_length = (self._config["fft_size"] // 2) + 1
+        self._raw_audio_sample = np.zeros(
+            MIC_RATE // self._config["sample_rate"],
+            dtype=np.float32,
+        )
+        self._phase_vocoder = aubio.pvoc(
+            self._config["fft_size"],
+            MIC_RATE // self._config["sample_rate"],
+        )
+        self._frequency_domain_null = aubio.cvec(self._config["fft_size"])
+        self._frequency_domain = self._frequency_domain_null
+        self._processed_audio_sample = self._raw_audio_sample.copy()
+        self._volume = 0.0
+        self._volume_filter.value = 0.0
+        self._frequency_domain_x = np.linspace(0, MIC_RATE, freq_domain_length)
+
+        samples_to_delay = int(0.001 * self._config["delay_ms"] * self._config["sample_rate"])
+        if samples_to_delay:
+            self.delay_queue = queue.Queue(maxsize=samples_to_delay)
+        else:
+            self.delay_queue = None
+
+    def pre_process_audio(self):
+        self._raw_audio_sample[np.isnan(self._raw_audio_sample)] = 0
         self._volume = 1 + aubio.db_spl(self._raw_audio_sample) / 100
         self._volume = max(0, min(1, self._volume))
         self._volume_filter.update(self._volume)
 
-        # Calculate the frequency domain from the filtered data and
-        # force all zeros when below the volume threshold
         if self._volume_filter.value > self._config["min_volume"]:
             self._processed_audio_sample = self._raw_audio_sample
-
-            # Perform a pre-emphasis to balance the highs and lows
             if self.pre_emphasis:
-                self._processed_audio_sample = self.pre_emphasis(
-                    self._raw_audio_sample
-                )
-
-            # Pass into the phase vocoder to get a windowed FFT
-            self._frequency_domain = self._phase_vocoder(
-                self._processed_audio_sample
-            )
+                self._processed_audio_sample = self.pre_emphasis(self._raw_audio_sample)
+            self._frequency_domain = self._phase_vocoder(self._processed_audio_sample)
         else:
             self._frequency_domain = self._frequency_domain_null
 
     def audio_sample(self, raw=False):
-        """Returns the raw audio sample"""
-
         if raw:
             return self._raw_audio_sample
         return self._processed_audio_sample

@@ -25,11 +25,12 @@ class AudioDevicesEndpoint(RestEndpoint):
             web.Response: The response containing the list of audio devices and the active device index.
         """
         audio_config = AudioInputSource.AUDIO_CONFIG_SCHEMA.fget()(
-            self._ledfx.config.get("audio_device", {})
+            self._ledfx.config.get("audio", {})
         )
 
         response = {}
-        response["active_device_index"] = audio_config["audio_device"]
+        response["active_device_index"] = audio_config.get("audio_device")
+        response["active_device_name"] = audio_config.get("audio_device_name", "")
         response["devices"] = (
             AudioInputSource.input_devices()
         )  # dict(enumerate(input_devices))
@@ -53,20 +54,29 @@ class AudioDevicesEndpoint(RestEndpoint):
 
         index = data.get("index")
         if index is None:
+            index = data.get("audio_device")
+        requested_name = data.get("name") or data.get("audio_device_name")
+        devices = AudioInputSource.input_devices()
+        if index is None and not isinstance(requested_name, str):
             return await self.invalid_request(
-                "Required attribute 'index' was not provided"
+                "Provide an input device index or its saved name"
             )
+        if index is None:
+            if not requested_name.strip():
+                return await self.invalid_request("Audio input name cannot be empty")
+            index = next((i for i, name in devices.items() if name == requested_name), None)
 
         valid_indexes = AudioInputSource.valid_device_indexes()
 
-        if index not in valid_indexes:
+        if index is not None and index not in valid_indexes:
             return await self.invalid_request(
                 f"Invalid device index [{index}]"
             )
 
         # Update and save config
-        new_config = self._ledfx.config.get("audio", {})
-        new_config["device_index"] = int(index)
+        new_config = dict(self._ledfx.config.get("audio", {}))
+        new_config["audio_device"] = int(index) if index is not None else None
+        new_config["audio_device_name"] = devices[index] if index is not None else requested_name
         self._ledfx.config["audio"] = new_config
 
         save_config(
@@ -77,4 +87,4 @@ class AudioDevicesEndpoint(RestEndpoint):
         if self._ledfx.audio:
             self._ledfx.audio.update_config(new_config)
 
-        await self.request_success()
+        return await self.request_success()

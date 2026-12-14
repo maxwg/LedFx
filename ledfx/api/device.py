@@ -127,7 +127,10 @@ class DeviceEndpoint(RestEndpoint):
             _LOGGER.warning(error_message)
             return await self.internal_error(error_message, "error")
 
-        device.activate()
+        transport = getattr(device,"subdevice",None)
+        if (device.type != "wled" or not device.is_active() or transport is None
+                or not transport.is_active() or getattr(transport,"connection_warning",False)):
+            device.activate()
         return await self.bare_request_success(response)
 
     async def delete(self, device_id) -> web.Response:

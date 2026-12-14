@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pybase64
+from audio_hotplug import create_monitor
 
 from ledfx.color import (
     LEDFX_COLORS,
@@ -32,6 +33,7 @@ from ledfx.devices import Devices
 from ledfx.effects import Effects
 from ledfx.effects.math import interpolate_pixels
 from ledfx.events import (
+    AudioDeviceListChangedEvent,
     Event,
     Events,
     LedFxShutdownEvent,
@@ -82,6 +84,8 @@ class LedFxCore:
 
         self.icon = icon
         self.config_dir = config_dir
+        self.audio = None
+        self.audio_device_monitor = None
 
         if clear_config:
             _LOGGER.warning("Clearing LedFx config.")
@@ -148,6 +152,39 @@ class LedFxCore:
                 "Visualisation configuration updated - resetting visualisation event listeners."
             )
             self.setup_visualisation_events()
+
+    def _start_audio_device_monitor(self):
+        """Start the audio device monitor for the current platform."""
+        try:
+            self.audio_device_monitor = create_monitor(loop=self.loop, debounce_ms=200)
+            if self.audio_device_monitor:
+                self.audio_device_monitor.start(self._on_audio_devices_changed)
+                _LOGGER.info("Audio device monitor enabled")
+            else:
+                _LOGGER.debug("Audio device monitoring not available on this platform")
+        except Exception as e:
+            _LOGGER.warning(
+                "Failed to start audio device monitor: %s. "
+                "Device list will not update automatically when devices are added/removed.",
+                e,
+            )
+
+    async def _on_audio_devices_changed(self):
+        """
+        Callback for audio-hotplug library when device changes detected.
+        Delegates all audio recovery logic to AudioInputSource.handle_device_list_change().
+        """
+        from ledfx.effects.audio import AudioInputSource
+
+        refresh = (
+            self.audio.handle_device_list_change
+            if self.audio is not None
+            else AudioInputSource.refresh_device_list
+        )
+        await self.loop.run_in_executor(None, refresh)
+
+        self.events.fire_event(AudioDeviceListChangedEvent())
+        _LOGGER.info("Audio device list updated in response to system change")
 
     def dev_enabled(self):
         return self.config["dev_mode"]
@@ -395,6 +432,8 @@ class LedFxCore:
             self.integrations.activate_integrations(), self.loop
         )
 
+        self._start_audio_device_monitor()
+
         if open_ui:
             self.open_ui()
 
@@ -417,6 +456,11 @@ class LedFxCore:
             _LOGGER.info(self.EXIT_CODES.get(exit_code, "Unknown exit code."))
             # Fire a shutdown event
             self.events.fire_event(LedFxShutdownEvent())
+            if self.audio_device_monitor:
+                try:
+                    self.audio_device_monitor.stop()
+                except Exception as e:
+                    _LOGGER.warning("Error stopping audio device monitor: %s", e)
             _LOGGER.info("Stopping HTTP Server...")
             await self.http.stop()
 

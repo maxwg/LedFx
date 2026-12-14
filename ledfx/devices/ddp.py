@@ -1,5 +1,7 @@
 import logging
 import struct
+from collections import deque
+from time import perf_counter
 from socket import socket
 from typing import Union
 
@@ -55,6 +57,9 @@ class DDPDevice(UDPDevice):
         super().__init__(ledfx, config)
         self._device_type = "DDP"
         self.frame_count = 0
+        self.sent_frames = 0
+        self._last_send_at = None
+        self.frame_intervals = deque(maxlen=300)
         self.connection_warning = False
         self.destination_port = self._config["port"]
 
@@ -79,6 +84,11 @@ class DDPDevice(UDPDevice):
                 data,
                 self.frame_count,
             )
+            now = perf_counter()
+            if self._last_send_at is not None:
+                self.frame_intervals.append(now-self._last_send_at)
+            self._last_send_at = now
+            self.sent_frames += 1
             if self.connection_warning:
                 # If we have reconnected, log it, come back online, and fire an event to the frontend
                 _LOGGER.info(f"DDP connection to {self.name} re-established.")

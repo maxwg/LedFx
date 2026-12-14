@@ -1,19 +1,13 @@
 import numpy as np
 import voluptuous as vol
 
-from time import time, sleep
-from enum import Enum
-from random import randint
-from ledfx.effects.chromance_ripple import Ripple, RippleState, fmap
+from time import monotonic
+from random import randint, uniform
+from ledfx.effects.chromance_ripple import Ripple, RippleState
 from ledfx.effects.chromance_config import segmentConnections, ledAssignments, led_order
 from ledfx.effects.audio import AudioReactiveEffect
 from ledfx.effects.temporal import TemporalEffect
-from random import uniform
-import requests
-import audioop
-import asyncio
-import math
-import datetime
+
 
 nodeConnections = [
     [-1, -1, -1, -1, 0, -1],
@@ -65,173 +59,98 @@ segsToLight = [70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 476, 477,
 class ChromanceRippleEffect(AudioReactiveEffect, TemporalEffect):
     NAME = "Chromance-Erdtree"
     CATEGORY = "2D"
-    phase = 0
-    volumeHistory = np.zeros(60)
-    vIdx = 0
-    # wroteVol = False
-    task = None
-    future = None
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop) # Here
-    lastTime = time()
 
-    CONFIG_SCHEMA = vol.Schema({})
+    CONFIG_SCHEMA = vol.Schema({
+        vol.Optional(
+            "heat_amount", default=1.0,
+            description="Red surge on loud audio. Set to 0 for the original golden ripple effect.",
+        ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
+    })
 
     def on_activate(self, pixel_count):
+        if pixel_count != 560:
+            raise ValueError("Erdtree requires the 560-pixel Chromance layout")
+        self.phase = 0.0
+        self._led_order = np.asarray(led_order, dtype=np.intp)
+        self._base_leds = np.asarray(segsToLight, dtype=np.intp)
+        self._pixels = np.zeros((560, 3))
         self.r = np.zeros((40, 14, 3))
-        self.ripples = [Ripple(i) for i in range(0, 40)]
-        # asyncio.create_task(self.run_forever())
-    #
-    # async def run_forever(self):
-    #     while True:
-    #         await asyncio.sleep(0.02)
+        self.ripples = [Ripple(i) for i in range(40)]
+        self.heat = 0.0
+        self.volumeHistory = np.zeros(60)
+        self.vIdx = 0
 
-    def lightSegment(self, pixels, segment, color ,arr):
+    def lightSegment(self, pixels, segment, color, arr):
         leds = ledAssignments[segment]
-        m = min(leds[0], leds[1])
-        M = max(leds[0], leds[1])
-        for i in range(m, M + 1):
-            arr.append(i)
-            pixels[i][0] = max(color[0], pixels[i][0])
-            pixels[i][1] = max(color[1], pixels[i][1])
-            pixels[i][2] = max(color[2], pixels[i][2])
-        # leds = ledAssignments[segment]
-        # m, M = min(leds), max(leds)
-        # pixels[m:M + 1] = np.maximum(pixels[m:M + 1], color)
+        start, stop = min(leds), max(leds) + 1
+        arr.extend(range(start, stop))
+        pixels[start:stop] = np.maximum(pixels[start:stop], color)
 
     def lightPixels(self, pixels, indexes, color):
-        for i in indexes:
-            pixels[i][0] = max(color[0], pixels[i][0])
-            pixels[i][1] = max(color[1], pixels[i][1])
-            pixels[i][2] = max(color[2], pixels[i][2])
-
+        pixels[indexes] = np.maximum(pixels[indexes], color)
 
     def audio_data_updated(self, data):
-        volume = np.sum(self.melbank(filtered=True))*5
+        # Preserve the original sensitivity and volume scale.
+        volume = np.sum(self.melbank(filtered=True)) * 5
         self.vIdx = (self.vIdx + 1) % len(self.volumeHistory)
         self.volumeHistory[self.vIdx] = volume
-    # def get_audio(self):
-    #     try:
-    #
-    #
-    #         # Calculate volume using RMS
-    #         volume = 0
-    #         print(volume)
-    #         self.volume[self.vIdx] = volume
-    #         self.vIdx = (self.vIdx + 1) % len(self.volume)
-    #     except Exception as e:
-    #         # Handle any errors
-    #         print("Error capturing audio:", e)
-
 
     def render(self):
-        # print(time() - self.lastTime)
-        # self.lastTime = time()
-        current_time = datetime.datetime.now().strftime("%H%M")
-        current_time_numeric = int(current_time)
-
-        # Check if the current time is between 10:00 PM (2200) and 9:30 AM (0930)
-        if 2200 <= current_time_numeric or current_time_numeric <= 930:
-            self.pixels = np.zeros((560, 3))
-            # sleep(100)
-            return
-
-        a = time()
+        # The startup controller owns hours; original animation steps run at
+        # the device refresh rate (21 FPS on this tree).
         self.phase += 0.1
+        volume = self.volumeHistory[self.vIdx]
+        spawn_chance = 200
+        colors = rippleColors
+        if volume > 10:
+            spawn_chance = 5
+            colors = intenseRippleColors
+        if volume > 20:
+            spawn_chance = 1
 
-        spawnChance = 200
-        useCol = rippleColors
-        vol = self.volumeHistory[self.vIdx]
-        # if vol > 2:
-        #     spawnChance = 60
-        # if vol > :
-        #     spawnChance = 25
-        if vol > 10:
-            spawnChance = 5
-            useCol = intenseRippleColors
-        if vol > 20:
-            spawnChance = 1
-            useCol = intenseRippleColors
-
-        for i in range(0, len(self.ripples)):
-            ripple = self.ripples[i]
+        # Keep the original random calls, paths, colors, and ripple lifetimes.
+        for ripple in self.ripples:
             if ripple.state == RippleState.dead:
-                if randint(0, spawnChance) == 0:
-                    color = useCol[randint(0, len(useCol) - 1)]
-                    ripple.start(20 if randint(0,1) == 1 else 15, 0, color, uniform(0.6, 2), uniform(1000, 6000), 1,
-                                 nodeConnections, segmentConnections)
+                if randint(0, spawn_chance) == 0:
+                    color = colors[randint(0, len(colors) - 1)]
+                    ripple.start(
+                        20 if randint(0, 1) == 1 else 15, 0, color,
+                        uniform(0.6, 2), uniform(1000, 6000), 1,
+                        nodeConnections, segmentConnections,
+                    )
             else:
                 ripple.advance(self.r)
 
-        b = time()
-        # print("AB", (b - a)*1000)
-
         self.r *= 0.94
-        self.r[np.average(self.r, axis=2) < 10] = [0, 0, 0]
-        # for i in range (0, 40):
-        #     for j in range (0, 14):
-        #         self.r[i][j] = self.r[i][j] * 0.94
-        #         if np.average(self.r[i][j]) < 10:
-        #             self.r[i][j] = [0,0,0] # too dark to show well
+        self.r[np.average(self.r, axis=2) < 10] = 0
 
-        pixels = np.zeros((560, 3))
-        i = 0
-        for segment in range(0, 40):
-            for fromBottom in range(0, 14):
-                # led = round(fmap(fromBottom, 0, 13, ledAssignments[segment][1], ledAssignments[segment][0]))
-                pixels[led_order[i]] = self.r[segment][fromBottom]
-                i += 1
-                # pixels[led][0] = self.r[segment][fromBottom][0]
-                # pixels[led][1] = self.r[segment][fromBottom][1]
-                # pixels[led][2] = self.r[segment][fromBottom][2]
+        # A full permutation overwrites the reusable output buffer each frame.
+        pixels = self._pixels
+        pixels[self._led_order] = self.r.reshape(560, 3)
 
-        c = time()
-        # print("BC", (c - b)*1000)
+        glow = self.phase % 20
+        if glow > 10:
+            glow = 10 - (glow % 10)
+        base_color = (35 + glow, 15, 5 - glow / 2)
+        pixels[self._base_leds] = np.maximum(pixels[self._base_leds], base_color)
 
-        glowVal = 10
-        glowAdd = self.phase % (glowVal * 2)
-        if glowAdd > glowVal:
-            glowAdd = glowVal - (glowAdd % glowVal)
-        baseCol = (35 + glowAdd, 15, glowVal/2 - glowAdd/2)
-        # arr = []
-        # self.lightSegment(pixels, 31, baseCol, arr)
-        # self.lightSegment(pixels, 15, baseCol, arr)
-        # self.lightSegment(pixels, 26, baseCol, arr)
-        # self.lightSegment(pixels, 25, baseCol, arr)
-        # self.lightSegment(pixels, 13, baseCol, arr)
-        # self.lightSegment(pixels, 6, baseCol, arr)
-        # self.lightSegment(pixels, 27, baseCol, arr)
-        # self.lightSegment(pixels, 28, baseCol, arr)
-        # self.lightSegment(pixels, 19, baseCol, arr)
-        # self.lightSegment(pixels, 24, baseCol, arr)
-        # self.lightSegment(pixels, 17, baseCol, arr)
-        # self.lightSegment(pixels, 11, baseCol, arr)
-        # self.lightSegment(pixels, 22, baseCol, arr)
-        # self.lightSegment(pixels, 21, baseCol, arr)
-        # self.lightSegment(pixels, 14, baseCol, arr)
-        # self.lightSegment(pixels, 16, baseCol, arr)
-        # self.lightSegment(pixels, 1, baseCol, arr)
-        # self.lightSegment(pixels, 4, baseCol, arr)
-        # self.lightSegment(pixels, 35, baseCol, arr)
-        # self.lightSegment(pixels, 36, baseCol, arr)
-        # print(arr)
+        # Golden at rest; bounded red heat follows louder audio. Only the
+        # displayed frame changes, so trails and ripple colors return to gold.
+        heat_amount = self._config.get("heat_amount", 1.0)
+        if heat_amount:
+            target = min(1.0, max(0.0, (volume - 10.0) / 30.0))
+            response = 0.2 if target > self.heat else 0.05
+            self.heat += (target - self.heat) * response
+            if self.heat < 0.0001:
+                self.heat = 0.0
+            heat = self.heat * heat_amount
+            if heat:
+                lit = np.any(pixels > 0, axis=1)
+                pixels[lit, 0] = pixels[lit, 0] * (1.0 + heat * 1.5) + heat * 120.0
+                pixels[lit, 1:] *= 1.0 - heat * 0.65
+        else:
+            self.heat = 0.0
 
-        self.lightPixels(pixels, segsToLight, baseCol)
-        d = time()
-        # print("CD", (d - c)*1000)
-
-        # smoothly transition volume
-
-        # multiplier = (math.log10(moving_window_sum(self.volumeHistory, self.vIdx, 0.8)+1)+2)
-        multiplier = 1 + vol/10
-        self.pixels = pixels * multiplier
-
-def moving_window_sum(volume, index, decay):
-    window_sum = volume[index]
-    i = 1
-    while (index - i) >= 0 or (index + i) < len(volume):
-        left_value = volume[index - i] if (index - i) >= 0 else 0
-        right_value = volume[index + i] if (index + i) < len(volume) else 0
-        window_sum += (decay ** i) * (left_value + right_value)
-        i += 1
-    return window_sum
+        np.multiply(pixels, 1.0 + volume / 10.0, out=pixels)
+        # LedFx clips after brightness/blur; early clipping alters the look.
+        self.pixels = pixels
