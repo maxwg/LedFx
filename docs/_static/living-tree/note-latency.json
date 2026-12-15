@@ -1,0 +1,12 @@
+{
+  "before": {
+    "trials": 24,
+    "software_response_ms_p50": 51.54,
+    "software_response_ms_p95": 69.65
+  },
+  "after": {
+    "trials": 24,
+    "software_response_ms_p50": 37.54,
+    "software_response_ms_p95": 55.65
+  }
+}

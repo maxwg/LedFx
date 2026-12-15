@@ -1,0 +1,53 @@
+{
+  "bass": {
+    "counts": [
+      6,
+      0,
+      0
+    ],
+    "color_rgb": [
+      245.0,
+      48.0,
+      10.0
+    ],
+    "origin_height_min": 0.076,
+    "origin_height_max": 0.129
+  },
+  "mids": {
+    "counts": [
+      0,
+      6,
+      0
+    ],
+    "color_rgb": [
+      245.0,
+      226.0,
+      190.0
+    ],
+    "origin_height_min": 0.402,
+    "origin_height_max": 0.455
+  },
+  "treble": {
+    "counts": [
+      0,
+      0,
+      6
+    ],
+    "color_rgb": [
+      105.0,
+      172.0,
+      245.0
+    ],
+    "origin_height_min": 0.759,
+    "origin_height_max": 0.812
+  },
+  "dense_8hz": {
+    "expected_attacks": 48,
+    "spawned_notes": 48,
+    "max_concurrent": 12,
+    "render_ms_p50": 0.602,
+    "render_ms_p95": 0.724,
+    "unfinished_notes_erased": 0,
+    "hard_clipping": 0
+  }
+}

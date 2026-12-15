@@ -1,0 +1,102 @@
+{
+  "silence": {
+    "input_rms_max": 0.0,
+    "level_p95": 0.0,
+    "bass_p95": 0.0,
+    "mids_p95": 0.0,
+    "highs_p95": 0.0,
+    "brightness_mean": 30.51,
+    "clipped_channels_p95": 0.0,
+    "bursts": 0
+  },
+  "quiet_beat": {
+    "input_rms_max": 0.000999,
+    "level_p95": 0.822,
+    "bass_p95": 0.842,
+    "mids_p95": 0.17,
+    "highs_p95": 0.088,
+    "brightness_mean": 39.63,
+    "clipped_channels_p95": 0.0,
+    "bursts": 16
+  },
+  "bass": {
+    "input_rms_max": 0.018678,
+    "level_p95": 1.0,
+    "bass_p95": 0.621,
+    "mids_p95": 0.042,
+    "highs_p95": 0.023,
+    "brightness_mean": 40.22,
+    "clipped_channels_p95": 0.0,
+    "bursts": 1
+  },
+  "mids": {
+    "input_rms_max": 0.017767,
+    "level_p95": 1.0,
+    "bass_p95": 0.382,
+    "mids_p95": 0.183,
+    "highs_p95": 0.0,
+    "brightness_mean": 40.24,
+    "clipped_channels_p95": 0.0,
+    "bursts": 1
+  },
+  "treble": {
+    "input_rms_max": 0.017671,
+    "level_p95": 1.0,
+    "bass_p95": 0.0,
+    "mids_p95": 0.168,
+    "highs_p95": 0.091,
+    "brightness_mean": 39.74,
+    "clipped_channels_p95": 0.0,
+    "bursts": 1
+  },
+  "speech": {
+    "input_rms_max": 0.025755,
+    "level_p95": 0.993,
+    "bass_p95": 0.488,
+    "mids_p95": 0.29,
+    "highs_p95": 0.294,
+    "brightness_mean": 43.64,
+    "clipped_channels_p95": 0.0,
+    "bursts": 10
+  },
+  "silence_reset": {
+    "input_rms_max": 0.0,
+    "level_p95": 0.726,
+    "bass_p95": 0.234,
+    "mids_p95": 0.123,
+    "highs_p95": 0.0,
+    "brightness_mean": 36.95,
+    "clipped_channels_p95": 0.0,
+    "bursts": 0
+  },
+  "quiet_after_speech": {
+    "input_rms_max": 0.000999,
+    "level_p95": 0.461,
+    "bass_p95": 0.194,
+    "mids_p95": 0.123,
+    "highs_p95": 0.0,
+    "brightness_mean": 35.67,
+    "clipped_channels_p95": 0.0,
+    "bursts": 16
+  },
+  "music": {
+    "input_rms_max": 0.025278,
+    "level_p95": 0.941,
+    "bass_p95": 0.845,
+    "mids_p95": 0.169,
+    "highs_p95": 0.061,
+    "brightness_mean": 44.16,
+    "clipped_channels_p95": 0.0,
+    "bursts": 20
+  },
+  "silence_after": {
+    "input_rms_max": 0.0,
+    "level_p95": 0.387,
+    "bass_p95": 0.2,
+    "mids_p95": 0.043,
+    "highs_p95": 0.024,
+    "brightness_mean": 31.03,
+    "clipped_channels_p95": 0.0,
+    "bursts": 0
+  }
+}

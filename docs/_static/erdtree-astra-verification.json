@@ -1,0 +1,7 @@
+{
+  "100ms_red_brightness_ratio": 3.28,
+  "21_vs_60fps_mean_channel_difference": 0.018,
+  "astra_render_us_median": 233.15,
+  "astra_render_us_p95": 330.1,
+  "previous_render_us_median_at_volume25": 464.2
+}

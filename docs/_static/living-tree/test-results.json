@@ -1,0 +1,153 @@
+{
+  "silence": {
+    "before": {
+      "mean_brightness": 28.62,
+      "global_step_p95": 1.037,
+      "max_waves": 0,
+      "max_wisps": 1,
+      "events": 0,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 28.62,
+      "global_step_p95": 1.037,
+      "max_waves": 0,
+      "max_wisps": 1,
+      "events": 0,
+      "clipping": 0.0
+    }
+  },
+  "quiet_beat": {
+    "before": {
+      "mean_brightness": 40.94,
+      "global_step_p95": 3.164,
+      "max_waves": 8,
+      "max_wisps": 1,
+      "events": 32,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 38.73,
+      "global_step_p95": 3.273,
+      "max_waves": 6,
+      "max_wisps": 1,
+      "events": 32,
+      "clipping": 0.0
+    }
+  },
+  "music": {
+    "before": {
+      "mean_brightness": 43.64,
+      "global_step_p95": 2.666,
+      "max_waves": 8,
+      "max_wisps": 1,
+      "events": 32,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 40.55,
+      "global_step_p95": 2.686,
+      "max_waves": 6,
+      "max_wisps": 1,
+      "events": 32,
+      "clipping": 0.0
+    }
+  },
+  "bass_notes": {
+    "before": {
+      "mean_brightness": 36.41,
+      "global_step_p95": 4.199,
+      "max_waves": 7,
+      "max_wisps": 1,
+      "events": 8,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 35.13,
+      "global_step_p95": 4.36,
+      "max_waves": 5,
+      "max_wisps": 1,
+      "events": 8,
+      "clipping": 0.0
+    }
+  },
+  "mid_notes": {
+    "before": {
+      "mean_brightness": 42.65,
+      "global_step_p95": 4.453,
+      "max_waves": 5,
+      "max_wisps": 0,
+      "events": 8,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 39.03,
+      "global_step_p95": 5.588,
+      "max_waves": 4,
+      "max_wisps": 1,
+      "events": 8,
+      "clipping": 0.0
+    }
+  },
+  "high_notes": {
+    "before": {
+      "mean_brightness": 41.13,
+      "global_step_p95": 4.866,
+      "max_waves": 4,
+      "max_wisps": 1,
+      "events": 8,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 35.61,
+      "global_step_p95": 5.383,
+      "max_waves": 3,
+      "max_wisps": 1,
+      "events": 8,
+      "clipping": 0.0
+    }
+  },
+  "dense_notes": {
+    "before": {
+      "mean_brightness": 52.96,
+      "global_step_p95": 1.779,
+      "max_waves": 16,
+      "max_wisps": 1,
+      "events": 48,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 45.99,
+      "global_step_p95": 1.871,
+      "max_waves": 12,
+      "max_wisps": 1,
+      "events": 48,
+      "clipping": 0.0
+    }
+  },
+  "silence_after": {
+    "before": {
+      "mean_brightness": 29.74,
+      "global_step_p95": 1.145,
+      "max_waves": 14,
+      "max_wisps": 1,
+      "events": 0,
+      "clipping": 0.0
+    },
+    "living": {
+      "mean_brightness": 28.68,
+      "global_step_p95": 1.326,
+      "max_waves": 8,
+      "max_wisps": 1,
+      "events": 0,
+      "clipping": 0.0
+    }
+  },
+  "acceptance": {
+    "idle_branch_red_span_p75": 177.0,
+    "render_ms_median": 0.531,
+    "render_ms_p95": 1.075,
+    "max_wisps": 1,
+    "max_waves": 12
+  }
+}
